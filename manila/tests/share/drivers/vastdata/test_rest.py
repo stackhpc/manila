@@ -196,8 +196,10 @@ class TestSession(unittest.TestCase):
 
     @mock.patch("requests.Session.request")
     def test_request_with_pagination_envelope(self, mock_request):
-        """Test that paginated responses are unwrapped."""
-        # Mock a paginated response
+        """Session returns the raw paginated envelope.
+
+        Unwrapping happens in list()/ResourceIterator.
+        """
         paginated_response = {
             "count": 2,
             "results": [
@@ -217,12 +219,9 @@ class TestSession(unittest.TestCase):
 
         result = self.session.request("GET", "test_method", log_result=False)
 
-        # Result should be a list of Bunch objects (unwrapped from envelope)
-        self.assertIsInstance(result, list)
-        self.assertEqual(len(result), 2)
-        self.assertIsInstance(result[0], driver_util.Bunch)
-        self.assertEqual(result[0]["id"], 1)
-        self.assertEqual(result[1]["id"], 2)
+        self.assertIsInstance(result, driver_util.Bunch)
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(len(result["results"]), 2)
 
     @mock.patch("requests.Session.request")
     def test_request_without_pagination_envelope(self, mock_request):
@@ -274,11 +273,101 @@ class TestVastResource(unittest.TestCase):
     def setUp(self):
         self.mock_rest = mock.MagicMock()
         self.vast_resource = vast_rest.VastResource(self.mock_rest)
+        self.vast_resource.resource_name = "testresources"
 
     def test_list_with_filtering_params(self):
+        self.mock_rest.session.get.return_value = []
         self.vast_resource.list(name="test")
         self.mock_rest.session.get.assert_called_with(
-            self.vast_resource.resource_name, params={"name": "test"}
+            self.vast_resource.resource_name,
+            params={"name": "test", "page_size": 1000},
+        )
+
+    def test_list_unwraps_paginated_envelope(self):
+        self.mock_rest.session.get.return_value = driver_util.Bunch.from_dict({
+            "count": 2,
+            "next": None,
+            "previous": None,
+            "results": [
+                {"id": 1, "name": "a"},
+                {"id": 2, "name": "b"},
+            ],
+        })
+        result = self.vast_resource.list()
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["name"], "a")
+
+    def test_list_raises_on_unexpected_response_type(self):
+        self.mock_rest.session.get.return_value = "not-a-list"
+        self.assertRaises(
+            manila_exception.VastApiException, self.vast_resource.list)
+
+    def test_list_follows_next_pages(self):
+        page1 = driver_util.Bunch.from_dict({
+            "count": 3,
+            "next": "https://host/api/testresources/?page=2",
+            "previous": None,
+            "results": [{"id": 1}, {"id": 2}],
+        })
+        page2 = driver_util.Bunch.from_dict({
+            "count": 3,
+            "next": None,
+            "previous": "https://host/api/testresources/?page=1",
+            "results": [{"id": 3}],
+        })
+        self.mock_rest.session.get.return_value = page1
+        self.mock_rest.session.request.return_value = page2
+
+        result = self.vast_resource.list()
+        self.assertEqual([item["id"] for item in result], [1, 2, 3])
+        self.mock_rest.session.request.assert_called_once_with(
+            "GET", "testresources", params={"page": "2"},
+        )
+
+    def test_list_pagination_next_passes_query_via_params(self):
+        """Follow-up pages must keep filters in params=, not embedded in path.
+
+        Regression: embedding next's query in api_method let request() append
+        '/' onto path__startswith (/foo → /foo/), truncating multi-page lists.
+        """
+        page1 = driver_util.Bunch.from_dict({
+            "count": 4,
+            "next": (
+                "https://host/api/v1/views/"
+                "?fields=path&page=2&page_size=1000"
+                "&path__startswith=%2Fbright-flea"
+            ),
+            "previous": None,
+            "results": [
+                {"path": "/bright-flea/a"},
+                {"path": "/bright-flea/b"},
+            ],
+        })
+        page2 = driver_util.Bunch.from_dict({
+            "count": 4,
+            "next": None,
+            "previous": None,
+            "results": [
+                {"path": "/bright-flea/c"},
+                {"path": "/bright-flea/d"},
+            ],
+        })
+        self.mock_rest.session.get.return_value = page1
+        self.mock_rest.session.request.return_value = page2
+
+        result = self.vast_resource.list(
+            path__startswith="/bright-flea", fields="path", page_size=2
+        )
+        self.assertEqual(len(result), 4)
+        self.mock_rest.session.request.assert_called_once_with(
+            "GET",
+            "v1/views",
+            params={
+                "fields": "path",
+                "page": "2",
+                "page_size": "1000",
+                "path__startswith": "/bright-flea",
+            },
         )
 
     def test_create_with_provided_params(self):
@@ -717,9 +806,6 @@ class TestRestApi(unittest.TestCase):
 
     @mock.patch("manila.share.drivers.vastdata.rest.Session")
     def test_get_sw_version(self, mock_session):
-        mock_session.return_value.versions.return_value = [
-            mock.MagicMock(sys_version="1.0")
-        ]
         rest_api = vast_rest.RestApi(
             "host",
             "username",
@@ -728,6 +814,9 @@ class TestRestApi(unittest.TestCase):
             True,
             "1.0",
         )
+        rest_api.versions.list = mock.MagicMock(return_value=[
+            mock.MagicMock(sys_version="1.0")
+        ])
         version = rest_api.get_sw_version()
         self.assertEqual(version, "1.0")
 

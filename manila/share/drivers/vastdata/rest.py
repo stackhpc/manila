@@ -26,12 +26,15 @@ from requests import cookies
 
 from manila import exception
 from manila.share.drivers.vastdata import driver_util
+from manila.share.drivers.vastdata.rest_iterator import DEFAULT_PAGE_SIZE
+from manila.share.drivers.vastdata.rest_iterator import ResourceIterator
 import manila.utils as manila_utils
 
 LOG = logging.getLogger(__name__)
 
 
 class NoCookiesJar(cookies.RequestsCookieJar):
+
     def set(self, name, value, **kwargs):
         return None
 
@@ -85,7 +88,7 @@ class Session(requests.Session):
                 "POST",
                 f"{self.base_url}/token/",
                 verify=self.ssl_verify,
-                timeout=30,
+                timeout=5,
                 json={"username": self.username, "password": self.password},
             )
             resp.raise_for_status()
@@ -136,13 +139,6 @@ class Session(requests.Session):
             raise exception.VastApiException(reason=str(exc))
 
         ret = ret.json() if ret.content else {}
-
-        # Handle pagination envelope (dict with 'results' and 'count')
-        # This provides idempotent handling for both paginated and
-        # non-paginated responses from the API
-        if isinstance(ret, dict) and "results" in ret and "count" in ret:
-            # This is a paginated response, extract the results array
-            ret = ret["results"]
 
         if ret and log_result:
             formatted_response = textwrap.indent(
@@ -208,9 +204,14 @@ class VastResource(ABC):
         self.rest = rest  # For intercommunication between resources.
         self.session = rest.session
 
+    def iter(self, page_size=DEFAULT_PAGE_SIZE, **params):
+        """Create an iterator over list results (handles VMS pagination)."""
+        return ResourceIterator(
+            resource=self, initial_params=params, page_size=page_size)
+
     def list(self, **params):
-        """Get a list of entries with optional filtering params"""
-        return self.session.get(self.resource_name, params=params)
+        """Get a list of entries with optional filtering params."""
+        return self.iter(**params).all()
 
     def create(self, **params):
         """Create a new entry with provided params"""
@@ -355,6 +356,10 @@ class Snapshots(VastResource):
         return super().create(**data)
 
 
+class Versions(VastResource):
+    resource_name = "versions"
+
+
 class Folders(VastResource):
     resource_name = "folders"
 
@@ -405,6 +410,7 @@ class RestApi:
         self.vip_pools = VipPool(self)
         self.snapshots = Snapshots(self)
         self.folders = Folders(self)
+        self.versions = Versions(self)
 
         if not api_token:
             # Refresh auth token to avoid initial "forbidden" status error.
@@ -413,4 +419,4 @@ class RestApi:
     @cachetools.cached(cache=cachetools.TTLCache(ttl=60 * 60, maxsize=1))
     def get_sw_version(self):
         """Software version of cluster Rest API interacts with"""
-        return self.session.versions(status="success")[0].sys_version
+        return self.versions.list(status="success")[0].sys_version
